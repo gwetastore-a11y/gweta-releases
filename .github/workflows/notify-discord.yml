@@ -6,11 +6,21 @@ name: Notify Discord on Release
 # ditulis langsung di file ini (repo ini publik).
 on:
   release:
-    types: [published]
-  # Supaya bisa dites manual dari tab Actions ("Run workflow") tanpa perlu
-  # bikin rilis baru sungguhan — dipakai payload contoh di bawah kalau tidak
-  # ada context.payload.release (mis. dipicu manual, bukan dari event release).
-  workflow_dispatch: {}
+    # "published" saja tidak cukup: catatan rilis ditempel BELAKANGAN oleh
+    # scripts/set-release-notes.cjs, dan jedanya tidak bisa ditebak (34 dtk di
+    # v1.0.106, 2m40s di v1.0.107, 13 MENIT di v1.0.108 -- v1.0.108 terkirim
+    # tanpa catatan karena dulu cuma ditunggu ~4 menit). Jadi notifikasi dikirim
+    # saat catatannya BENAR-BENAR terisi: event "edited" yang mengubah body dari
+    # kosong jadi ada isinya. Tidak ada batas waktu lagi.
+    types: [published, edited]
+  # Tes manual / kirim ulang dari tab Actions ("Run workflow"). Isi "tag" (mis.
+  # v1.0.108) untuk mengirim ulang rilis sungguhan; kosongkan untuk pesan tes.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag rilis yang mau dikirim ulang ke Discord (kosongkan = pesan tes)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -25,34 +35,48 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         with:
           script: |
-            const release = context.payload.release || {
-              tag_name: "v0.0.0-test",
-              html_url: "https://github.com/gwetastore-a11y/gweta-releases",
-              body: "✅ **Fitur Ditambahkan**\n• Ini pesan tes manual dari tombol Run workflow.",
-            };
-            // Catatan rilis BELUM ada saat event ini terpicu: electron-builder
-            // mempublikasikan rilis tanpa body, lalu scripts/set-release-notes.cjs
-            // (hook postrelease:win di app) baru menempelkan catatannya ~30 detik
-            // kemudian. Akibatnya v1.0.106 terkirim ke Discord sebagai "Tidak ada
-            // catatan rilis" (2026-11-16). Jadi body diambil ulang dari API sampai
-            // terisi, maksimal ~4 menit; lewat dari itu tetap kirim apa adanya.
-            let notes = release.body || "";
-            if (!notes.trim() && release.id) {
-              for (let i = 0; i < 24 && !notes.trim(); i++) {
-                await new Promise((r) => setTimeout(r, 10000));
-                try {
-                  const { data } = await github.rest.repos.getRelease({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    release_id: release.id,
-                  });
-                  notes = data.body || "";
-                } catch (e) {
-                  console.log(`[notes] gagal ambil ulang rilis (percobaan ${i + 1}): ${e.message}`);
+            let release = context.payload.release;
+            const action = context.payload.action;
+
+            if (context.eventName === "workflow_dispatch") {
+              const tag = ((context.payload.inputs || {}).tag || "").trim();
+              if (tag) {
+                const { data } = await github.rest.repos.getReleaseByTag({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  tag,
+                });
+                release = data;
+              } else {
+                release = {
+                  tag_name: "v0.0.0-test",
+                  html_url: "https://github.com/gwetastore-a11y/gweta-releases",
+                  body: "✅ **Fitur Ditambahkan**\n• Ini pesan tes manual dari tombol Run workflow.",
+                };
+              }
+            } else {
+              if (release.draft || release.prerelease) {
+                console.log("[skip] rilis draft/prerelease -- tidak diumumkan.");
+                return;
+              }
+              const hasNotes = !!(release.body || "").trim();
+              if (action === "published" && !hasNotes) {
+                console.log("[skip] dipublikasikan tanpa catatan; notifikasi dikirim nanti saat catatan ditempel (event edited).");
+                return;
+              }
+              if (action === "edited") {
+                // Hanya saat body berubah dari KOSONG jadi ADA. Edit lain (judul,
+                // aset, atau koreksi catatan yang sudah terkirim) tidak memicu
+                // pesan ganda.
+                const bodyChange = (context.payload.changes || {}).body;
+                const wasEmpty = bodyChange && !(bodyChange.from || "").trim();
+                if (!wasEmpty || !hasNotes) {
+                  console.log("[skip] edit ini bukan pengisian catatan rilis pertama.");
+                  return;
                 }
               }
-              console.log(`[notes] catatan rilis ${notes.trim() ? "ditemukan" : "TETAP kosong setelah menunggu"}`);
             }
+            const notes = release.body || "";
             const body = notes.slice(0, 3800);
             // Tulis catatan rilis di GitHub pakai format ini supaya tampil rapi di
             // Discord: "✅ Fitur Ditambahkan", "🛠️ Diperbaiki", "🗑️ Dihapus", tiap
